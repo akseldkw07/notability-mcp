@@ -849,3 +849,253 @@ def add_open_note(app: MCPServer) -> None:
 
 if os.environ.get("NOTABILITY_MCP_ALLOW_OPEN") == "1":
     add_open_note(mcp)
+
+
+# --- writes into notes (opt-in) -----------------------------------------------------------
+
+WRITE_NOTE = ToolAnnotations(
+    read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=True
+)
+
+
+class Drawn(BaseModel):
+    note_id: str
+    page: int | None
+    items: list[str] = Field(
+        description="Ids of the shapes, strokes and text boxes drawn: pass to notability_erase "
+        "(or a later call's erase) to remove them"
+    )
+    erased: list[str]
+    ops: int = Field(description="Ops appended to the note")
+    applied: Literal["relaunched", "written"] = Field(
+        description="relaunched: Notability was quit, the note written and the app started again "
+        "(it loads the new ops and syncs them); written: the app wasn't running, so it picks "
+        "them up when it next starts"
+    )
+    notice: str | None = None
+
+
+type Apply = Literal["relaunch", "write_only"]
+
+APPLY_FIELD = Field(
+    description="relaunch (default): quit Notability (it saves and keeps its windows), write, "
+    "start it again and reopen the note: the only way the running app picks the change up. "
+    "write_only: write without touching the app; refused while the app runs, as it would "
+    "neither show the change nor keep it"
+)
+
+
+def _write_marks(
+    note_id: str,
+    page: int,
+    marks: list,
+    erase: list[str] | None,
+    dry_run: bool,
+    apply: Apply,
+    max_edge: int = MAX_EDGE,
+) -> Image | str:
+    from notability_mcp import appctl, draw
+    from notability_mcp.text import page_spans
+
+    try:
+        canonical = str(uuid.UUID(note_id))
+    except ValueError as e:
+        raise ToolError("note_id must be a note id from search or list results.") from e
+    try:
+        removed = [draw.parse_id(i) for i in erase or []]
+        log = local.change_log(canonical)
+        if log is None:
+            raise ToolError("Notability hasn't downloaded this note; open it in the app once.")
+        if dry_run:
+            p = draw.plan(canonical, log, page, marks, site=0, erase=removed)
+            note = decode_local(canonical, p.log)
+            target = note.pages[page - 1]
+            background = local.asset(target.pdf.asset) if target.pdf else None
+            spans = page_spans(note, target)
+            png = render_page(target, max_edge, background, _image, spans)
+            return Image(data=png, format="png")
+        if apply == "write_only" and appctl.running():
+            raise ToolError("Notability is running: use apply='relaunch' (the default).")
+        site = draw.site_for(canonical)
+        draw.backup()
+
+        def write() -> "draw.Plan":
+            current = local.change_log(canonical)
+            assert current is not None
+            p = draw.plan(canonical, current, page, marks, site, erase=removed)
+            draw.write_log(canonical, current, p.log)
+            return p
+
+        if apply == "relaunch":
+            p, _ = appctl.with_app_closed(draw.log_path(canonical), write, True, canonical)
+            applied = "relaunched"
+        else:
+            p, applied = write(), "written"
+    except (draw.DrawError, appctl.AppError) as e:
+        raise ToolError(str(e)) from e
+    return Drawn(
+        note_id=canonical,
+        page=page if marks else None,
+        items=[draw.format_id(i) for i in p.entities],
+        erased=[draw.format_id(i) for i in removed],
+        ops=len(p.ids),
+        applied=applied,
+        notice="notability_get_page_image shows the change after the next sync.",
+    ).model_dump_json()
+
+
+def add_ink_writes(app: MCPServer) -> None:
+    """Register the tools that draw into and erase from notes: opt-in."""
+    from notability_mcp import draw, sleeplog
+
+    @app.tool(
+        name="notability_draw",
+        title="Draw on a note page",
+        annotations=WRITE_NOTE,
+        structured_output=False,
+    )
+    def draw_on_page(
+        note_id: str,
+        page: Annotated[int, Field(ge=1)],
+        shapes: Annotated[
+            list[dict],
+            Field(
+                description="Coordinates in points from the page's top left (a PDF page's own "
+                "points, as PyMuPDF gives them). Each shape is one of: "
+                "{type:'rect', x0, y0, x1, y1, fill:'#000' (or 'none'), color, width}; "
+                "{type:'line', x0, y0, x1, y1, color, width}; "
+                "{type:'polygon', points:[[x,y],...], fill, color, width}; "
+                "{type:'stroke', points:[[x,y],...], color, width} (freehand ink); "
+                "{type:'text', x, y, text, size, align:'left'|'center'|'right', bold, color} "
+                "(one line in a text box; y is the baseline, x the left end, centre or right "
+                "end). Colours are '#rrggbb'."
+            ),
+        ],
+        erase: Annotated[
+            list[str] | None,
+            Field(description="Items to remove first: ids from an earlier call's items"),
+        ] = None,
+        dry_run: Annotated[
+            bool, Field(description="Write nothing; return the page as it would look")
+        ] = False,
+        apply: Annotated[Apply, APPLY_FIELD] = "relaunch",
+    ) -> Image | str:
+        """Draw shapes, ink and typed text onto a page of a note, natively: they become the
+        note's own items in Notability, synced to the user's other devices like their own ink.
+
+        Writing quits and restarts the Notability Mac app (about 10 s) unless dry_run. Check
+        the page first with dry_run=True. Returns the ids of what was drawn, for
+        notability_erase.
+        """
+        try:
+            marks = draw.parse_marks(shapes)
+        except draw.DrawError as e:
+            raise ToolError(str(e)) from e
+        return _write_marks(note_id, page, marks, erase, dry_run, apply)
+
+    @app.tool(
+        name="notability_draw_sleep_row",
+        title="Fill in a sleep diary row",
+        annotations=WRITE_NOTE,
+        structured_output=False,
+    )
+    def draw_sleep_row(
+        note_id: str,
+        page: Annotated[int, Field(ge=1)],
+        row: Annotated[int, Field(ge=1, le=7, description="Diary row on the page, 1-7")],
+        label: Annotated[str | None, Field(description="Date, e.g. 'Wed 12/16'")] = None,
+        in_bed: Annotated[str | None, Field(description="↓ time, 24-hour 'HH:MM'")] = None,
+        out_bed: Annotated[str | None, Field(description="↑ time, 'HH:MM'")] = None,
+        asleep: Annotated[
+            list[list[str]] | None,
+            Field(description="[[start, end], ...]: half hours blocked in (rounded)"),
+        ] = None,
+        resting: Annotated[
+            list[list[str]] | None,
+            Field(description="[[start, end], ...]: half hours with a diagonal (in bed awake)"),
+        ] = None,
+        marks: Annotated[
+            list[list[str]] | None,
+            Field(
+                description="[[time, letters], ...] above the row: S medicine, C caffeine, "
+                "A alcohol, P pain, E exercise, N nightmares. Marks at about the same time "
+                "as an arrow share its label, e.g. ↑C"
+            ),
+        ] = None,
+        total: Annotated[str | None, Field(description="Hours slept, e.g. '5.7'")] = None,
+        erase: Annotated[list[str] | None, Field(description="Items to remove first")] = None,
+        dry_run: bool = False,
+        apply: Annotated[Apply, APPLY_FIELD] = "relaunch",
+    ) -> Image | str:
+        """Fill in one row of a CBT-I sleep diary page (the 'Sleep Log' form: 7 rows, noon to
+        noon in half hours) the way the form asks, natively in the note. Times are 24-hour
+        clock times within the row's noon-to-noon day ('12:00' is the row's start). Same
+        writing behaviour as notability_draw."""
+        try:
+            spec = sleeplog.Row(
+                row=row,
+                label=label,
+                in_bed=in_bed,
+                out_bed=out_bed,
+                asleep=[(a, b) for a, b in asleep or []],
+                resting=[(a, b) for a, b in resting or []],
+                marks=[(t, s) for t, s in marks or []],
+                total=total,
+            )
+            drawn = sleeplog.row_marks(spec)
+        except (draw.DrawError, ValueError) as e:
+            raise ToolError(str(e)) from e
+        return _write_marks(note_id, page, drawn, erase, dry_run, apply)
+
+    @app.tool(name="notability_erase", title="Erase drawn items", annotations=WRITE_NOTE)
+    def erase_items(
+        note_id: str,
+        items: Annotated[list[str], Field(min_length=1, description="Ids like '0:95'")],
+        apply: Annotated[Apply, APPLY_FIELD] = "relaunch",
+    ) -> str:
+        """Remove shapes, strokes or text boxes from a note by id (as notability_draw returns
+        them), as the app's own eraser or undo would. Restarts the app like notability_draw."""
+        out = _write_marks(note_id, 1, [], items, False, apply)
+        assert isinstance(out, str)
+        return out
+
+
+class ImportedNote(BaseModel):
+    note_id: str
+    title: str | None
+    folder: str | None
+
+
+def add_import(app: MCPServer) -> None:
+    """Register notability_import_pdf: it adds a note, so it's opt-in."""
+    from notability_mcp import importer
+
+    adds_note = ToolAnnotations(
+        read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True
+    )
+
+    @app.tool(name="notability_import_pdf", title="Import a PDF", annotations=adds_note)
+    def import_pdf(
+        path: Annotated[str, Field(description="The PDF, e.g. '~/Desktop/slides.pdf'")],
+        title: Annotated[str | None, Field(description="Default: the file's name")] = None,
+        folder: Annotated[
+            str | None,
+            Field(
+                description="Folder name as in the app's folder picker; default: the folder "
+                "open in the app's sidebar"
+            ),
+        ] = None,
+    ) -> ImportedNote:
+        """Import a PDF into Notability as a new note, through the app's own Import sheet
+        (driven by accessibility), and return the new note's id. Each call adds a note."""
+        try:
+            got = importer.import_pdf(Path(path), title, folder)
+        except (importer.ImportError_, OSError, subprocess.SubprocessError) as e:
+            raise ToolError(str(e)) from e
+        return ImportedNote(note_id=got.note_id, title=_clean(got.title), folder=_clean(got.folder))
+
+
+if os.environ.get("NOTABILITY_MCP_ALLOW_INK_WRITES") == "1":
+    add_ink_writes(mcp)
+if os.environ.get("NOTABILITY_MCP_ALLOW_IMPORT") == "1":
+    add_import(mcp)

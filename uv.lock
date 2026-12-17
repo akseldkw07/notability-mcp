@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.14'",
@@ -569,6 +569,7 @@ name = "notability-mcp"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "flatbuffers" },
     { name = "keyring" },
     { name = "mcp" },
     { name = "onnxruntime", marker = "sys_platform != 'darwin'" },
@@ -590,6 +591,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "flatbuffers", specifier = ">=25.12.19" },
     { name = "keyring", specifier = ">=25.7.0" },
     { name = "mcp", specifier = ">=2.3,<3" },
     { name = "onnxruntime", marker = "sys_platform != 'darwin'", specifier = ">=1.20" },
