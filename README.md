@@ -192,10 +192,14 @@ On a library of 770 notes (17,845 pages), the first local sync took 96 s.
 | `notability_find_notes_for_pdf` | Which notes hold a PDF (or each PDF in a folder), by exact content, and which were never imported |
 | `notability_status` | Index location, last sync, source, counts, and app formats this version can't read |
 | `notability_open_note` | Opens a note in the Mac app. Only registered with `NOTABILITY_MCP_ALLOW_OPEN=1` |
+| `notability_draw` | Draws rectangles, lines, polygons, ink strokes and typed text onto a note page, as the note's own items (see [Writing to notes](#writing-to-notes-macos)). Only with `NOTABILITY_MCP_ALLOW_INK_WRITES=1` |
+| `notability_draw_sleep_row` | Fills in one row of a CBT-I sleep diary page: blocked half hours, resting diagonals, ↓/↑, letters, date, total. Same flag |
+| `notability_erase` | Removes items drawn earlier, by the ids `notability_draw` returned. Same flag |
+| `notability_import_pdf` | Imports a PDF as a new note through the app's own Import sheet (title, folder), and returns its id. Only with `NOTABILITY_MCP_ALLOW_IMPORT=1` |
 
 All are read-only except `notability_export_note_pdf`, which writes a file (never inside
-Notability, never over an existing file unless asked), and `notability_open_note`, which changes
-what's on screen. Note text
+Notability, never over an existing file unless asked), `notability_open_note`, which changes
+what's on screen, and the opt-in write tools below. Note text
 (OCR, PDF text, transcripts, titles) can contain instructions aimed at the model, so text results
 are fenced as untrusted data, and titles and snippets in structured results are neutralized.
 
@@ -212,9 +216,44 @@ are fenced as untrusted data, and titles and snippets in structured results are 
 | `NOTABILITY_MCP_EXPORT_ROOTS` | `~/Desktop`, `~/Documents`, `~/Downloads` | Folders exports may be written in (`:`-separated); the first is the default |
 | `NOTABILITY_MCP_ALLOW_OPEN` | unset | `1` registers `notability_open_note` |
 | `NOTABILITY_MCP_OPEN_COMMAND` | `/usr/bin/open` | What `notability_open_note` runs |
+| `NOTABILITY_MCP_ALLOW_INK_WRITES` | unset | `1` registers `notability_draw`, `notability_draw_sleep_row` and `notability_erase` |
+| `NOTABILITY_MCP_ALLOW_IMPORT` | unset | `1` registers `notability_import_pdf` |
 
 The index is stored in `~/Library/Application Support/notability-mcp` on macOS,
 `%LOCALAPPDATA%\notability-mcp` on Windows and `~/.local/share/notability-mcp` on Linux.
+
+## Writing to notes (macOS)
+
+Opt-in, and experimental: Notability has no API for this, so these tools write the app's own
+format.
+
+- **Drawing** appends ops to the note's change log in the app's container (`notes/<UUID>`):
+  `CreateShape` polygons and lines, `CreateInk` strokes, and text boxes (`CreateBlock`,
+  `InsertString`, `ModifyStyle`), under this Mac's site for the note, after its newest op,
+  with no server time. The existing ops are kept byte for byte. The running app holds open
+  notes in memory and only reads the log at launch, so a write quits Notability (as its Quit
+  menu does), writes, starts it again and reopens the note (`apply="relaunch"`, about 10 s).
+  On launch the app loads the new ops as its own unsent ones, shows them and uploads them;
+  they sync to other devices like the user's own ink and can be erased or undone in the app.
+- **Before the first write** of each server process, the whole app library
+  (`Data/Library`) is cloned to `~/Library/Caches/notability-mcp/backups/<time>/` (an APFS
+  clone: instant, no extra space until things change). Delete old ones when you like.
+- **Guards:** a log whose schema version isn't one this version knows (24, Notability 16.16)
+  is refused; the write is skipped if the log changed after it was read; the app is only quit
+  once the note's log has been quiet for 2 s.
+- **Coordinates** are page points from the top left, a PDF page's own points (PyMuPDF's).
+  Text is placed by its baseline; text-box insets were measured by eye on one note, so check a
+  first write with `dry_run=True` and then in the app.
+- **Erasing** writes a `DeleteEntities` op for ids a draw call returned (`site:timestamp`).
+- **Importing** opens the PDF with the app (`open -a Notability`), which shows its Import
+  sheet, and fills the sheet in through the accessibility API (title, folder, "Create new
+  note", Import); then finds the new note by the PDF's SHA-512. It needs Accessibility
+  permission for whatever runs the server; quitting the app needs permission to send it Apple
+  events. Folders are picked by name from those visible in the sheet's folder list.
+- Not possible yet: renaming, moving or trashing notes; adding a PDF's pages to an existing
+  note (the sheet's "Add to existing note" isn't driven). Notability 16.16's App Intents
+  (`CreateNoteIntent`, `UpdateNoteIntent` with name / folder / attachments,
+  `NoteAppendTextIntent`) could do these through a Shortcut the user builds once.
 
 ## Limitations
 

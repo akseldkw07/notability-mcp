@@ -1,8 +1,9 @@
 # TODO
 
 What's planned for this fork, after the port from the TypeScript server (see
-[history/](history/) for how the fork came about). Everything stays read-only with respect to
-Notability: tools may write files *outside* the app's container, never inside it.
+[history/](history/) for how the fork came about). Tools are read-only with respect to
+Notability, except the opt-in write tools (`NOTABILITY_MCP_ALLOW_INK_WRITES`,
+`NOTABILITY_MCP_ALLOW_IMPORT`; see the README's "Writing to notes").
 
 ## Tools
 
@@ -20,20 +21,32 @@ Notability: tools may write files *outside* the app's container, never inside it
    are re-imported and inserted next to the pages they replace): check, from the note's page
    order and the PDF assets of each page, that every revised page sits next to the page it
    replaces and the replaced page is gone. Needs item 3's page data.
-5. **`notability_import_pdf`** (writes, through the app). Notability declares itself an Editor
-   for `com.adobe.pdf`, so `open -a Notability <file>` hands a PDF to the app's own import, which
-   creates a new note; nothing is written into the container by this server. Untested: check
-   whether the app asks for a folder, and return the new note's id by polling for the PDF's
-   hash (`notability_find_notes_for_pdf`). Opt-in like `notability_open_note`, since each call
-   adds a note.
-6. **Google Drive.** Probably no tool: export to a local folder, then upload with a Google Drive
+5. **Notes by App Intents.** Notability 16.16 has `CreateNoteIntent` (name, content,
+   attachments, folder), `UpdateNoteIntent` (rename, move to a folder, add attachments) and
+   `NoteAppendTextIntent`, visible to Shortcuts. With a Shortcut the user builds once
+   (`shortcuts run ... --input-path`), these would rename and move notes and maybe add a
+   PDF to an existing note; there's no intent to trash a note.
+6. **Drawing: measure text boxes.** `draw.TEXT_INSET` (3.5) and the box's line metrics were
+   measured by eye on one note; `text.BOX_PADDING` (0, used by the renderer) disagrees.
+   Measure both on an app export of a note with written text boxes, and make them one value.
+   Paragraph alignment in a written text box was ignored by the app; find out why (the
+   ModifyParagraphStyle boundaries?) instead of offsetting by measured width.
+7. **Drawing: other ops.** Highlighter (tool 2) and pencil, arrows (Line.arrowHead), ellipses
+   (NormalShape), and the sleep-log row on other forms (geometry in `sleeplog.py` is one
+   form's).
+8. **Drawing without a restart.** The running app holds a note's ops in memory and only
+   reads its log at launch. Sending the ops through Notability's server (as its web app does)
+   would show them live, but needs the user's token and writes through the private web API.
+9. **Google Drive.** Probably no tool: export to a local folder, then upload with a Google Drive
    connector, or export straight into a Google Drive for desktop folder
    (`~/Library/CloudStorage/GoogleDrive-<account>/My Drive/`). Sharing would need the Drive API
    (OAuth, `drive.file` scope) and is outward-facing: only with recipients the user confirms,
    never taken from note text.
 
-Merging pages into an existing note isn't possible: there's no API, and writing the app's change
-logs while it runs and syncs risks corrupting notes.
+Writing a change log while the app runs doesn't work: the app holds open notes in memory and
+overwrites the log from there. The draw tools quit the app first, write, and start it again
+(December 2026, Notability 16.16: the app loaded, showed and uploaded the ops). Adding a PDF's
+pages to an existing note is still not done (the Import sheet's "Add to existing note").
 
 ## Rendering
 
@@ -81,6 +94,12 @@ anything bigger than a fix:
 7. `feat(render): shapes, paper and typed text`, with the parity check that measured them.
 
 ## Done
+
+- **Write tools** (December 2026, Notability 16.16): `notability_draw`,
+  `notability_draw_sleep_row`, `notability_erase` (change-log ops written with the app quit,
+  then relaunched) and `notability_import_pdf` (the app's Import sheet, by accessibility).
+  Tested on a real note: the app showed the ops after relaunch and uploaded them
+  (`ops_bundle_cache.serverOpCount` caught up, `op_buffer` empty).
 
 - **Exports match the app's** (#5, #6, 2026-11-03), checked by `tests/test_parity.py` against
   the app's own PDFs of 17 notes picked to cover what we render (all pass):

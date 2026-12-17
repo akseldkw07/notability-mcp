@@ -2,6 +2,7 @@ import pytest
 
 from notability_mcp import draw
 from notability_mcp.bundle import LINE, POLYGON, TEXT_BLOCK, decode_local
+from notability_mcp.text import Font, baseline_depth
 
 
 def _empty_log() -> bytes:
@@ -27,7 +28,12 @@ def test_marks_round_trip_through_the_decoder():
     assert (line.kind, line.origin, line.points) == (LINE, (10.0, 20.0), [(0, 0), (20, -15)])
     assert line.width == pytest.approx(1.2)
     [box] = page.blocks
-    assert box.kind == TEXT_BLOCK and box.origin == (50.0, 60.0)
+    # the box sits around the text: (50, 60) is where its baseline starts
+    font = Font("Helvetica Neue", 9.0, True)  # the note's default family
+    assert box.kind == TEXT_BLOCK
+    assert box.origin == pytest.approx(
+        (50 - draw.TEXT_INSET, 60 - baseline_depth(font) - draw.TEXT_INSET)
+    )
     [run] = box.text
     assert (run.text, run.style.size, run.style.bold) == ("Wed 12/16", 9.0, True)
     [ink] = page.inks

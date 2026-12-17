@@ -5,7 +5,8 @@ The change log (`notes/<UUID>` in the app's container) is an OpsBundle: root {0:
 schemaVersion}. Each Op is {0: id (site, Lamport timestamp), 1: clientTime ms, 2: serverTime ms
 (set once the server has the op), 3: audioTime, 4/5: payload}. New ops are written with this
 Mac's site for the note (`note_metadata.editorSite`), timestamps after the newest op in the log,
-and no serverTime: the app treats them as its own ops that the server hasn't acknowledged yet.
+and no serverTime: the app treats them as its own ops that the server hasn't acknowledged yet,
+and uploads them when it next loads the note from disk (at launch; see `appctl`).
 
 Appending never rewrites the existing ops: the old log is kept byte for byte after a new root
 and ops vector (FlatBuffers offsets are relative, so a block moved as a whole stays valid).
@@ -18,15 +19,18 @@ import os
 import struct
 import subprocess
 import time
+import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import flatbuffers
 
 from notability_mcp import local
 from notability_mcp.bundle import SeqId, _Table, decode_local
+
+type Id = tuple[int, int]
 
 CREATE_INK, CREATE_SHAPE, CREATE_BLOCK, INSERT_STRING, MODIFY_STYLE = 15, 18, 22, 8, 12
 DELETE_ENTITIES = 25
@@ -35,7 +39,16 @@ SCHEMA_VERSION = 24  # root field 1 of the logs this was written against (Notabi
 KNOWN_SCHEMAS = {24}
 _ALIGN = 16  # blocks are placed at offsets aligned to this (u64 fields need 8)
 
+# Text boxes, as the app draws them (Notability 16.16, measured by eye on one note): the text
+# sits TEXT_INSET inside the box, its first baseline text.baseline_depth below that. Boxes are
+# TEXT_SLACK wider than their text, as a box too narrow for its text wraps it. The app ignored
+# paragraph alignment in a text box written this way, so text is placed left-aligned, at an
+# offset from its measured width.
+TEXT_INSET = 3.5
+TEXT_SLACK = 8.0
+
 type Rgba = tuple[int, int, int, int]
+type Align = Literal["left", "center", "right"]
 
 
 class DrawError(ValueError):
@@ -81,7 +94,6 @@ class Line:
     y1: float
     color: Rgba = (0, 0, 0, 255)
     width: float = 1.5
-    arrow: int = 0  # Line.arrowHead: 0 none (other values not yet measured)
 
 
 @dataclass
@@ -103,21 +115,36 @@ class Stroke:
 
 @dataclass
 class Text:
-    """A text box: its top left at (x, y)."""
+    """One line of typed text in a text box. (x, y) is the anchor on the baseline: the text's
+    left end, centre or right end, per `align`."""
 
     x: float
     y: float
     text: str
     size: float = 10.0
+    align: Align = "left"
     bold: bool = False
     color: Rgba | None = None
-    box: tuple[float, float] | None = None  # width, height; default from the text
+
+    def box(self, family: str = "Inter") -> tuple[float, float, float, float]:
+        """The text box, in the note's default font `family`: x, y (top left), width, height."""
+        from notability_mcp.text import Font, baseline_depth, line_height, text_width
+
+        font = Font(family, self.size, self.bold)
+        tw = text_width(self.text, font)
+        left = {"left": self.x, "center": self.x - tw / 2}.get(self.align, self.x - tw)
+        return (
+            left - TEXT_INSET,
+            self.y - baseline_depth(font) - TEXT_INSET,
+            tw + 2 * TEXT_INSET + TEXT_SLACK,
+            line_height(font) + 2 * TEXT_INSET,
+        )
 
 
 type Mark = Rect | Line | Polygon | Stroke | Text
 
 MAX_MARKS = 2000
-MAX_TEXT = 500
+MAX_TEXT = 200
 COORD_LIMIT = 20_000.0
 
 
@@ -125,6 +152,8 @@ def _num(d: dict, key: str, default: float | None = None) -> float:
     v = d.get(key, default)
     if v is None:
         raise DrawError(f"missing {key!r} in {d}")
+    if isinstance(v, bool):
+        raise DrawError(f"{key!r} must be a number in {d}")
     try:
         f = float(v)
     except (TypeError, ValueError) as e:
@@ -136,9 +165,18 @@ def _num(d: dict, key: str, default: float | None = None) -> float:
 
 def _points(d: dict) -> list[tuple[float, float]]:
     pts = d.get("points")
-    if not isinstance(pts, list) or len(pts) < 2:
+    if (
+        not isinstance(pts, list)
+        or len(pts) < 2
+        or not all(isinstance(p, list | tuple) and len(p) == 2 for p in pts)
+    ):
         raise DrawError(f"'points' must be a list of [x, y] (2 or more) in {d}")
-    return [(_num({"x": p[0]}, "x"), _num({"y": p[1]}, "y")) for p in pts]
+    return [(_num({"v": p[0]}, "v"), _num({"v": p[1]}, "v")) for p in pts]
+
+
+def _fill(d: dict, default: str | None) -> Rgba | None:
+    fill = d.get("fill", default)
+    return None if fill in (None, "none", "") else parse_color(fill)
 
 
 def parse_marks(items: Iterable[dict]) -> list[Mark]:
@@ -148,58 +186,61 @@ def parse_marks(items: Iterable[dict]) -> list[Mark]:
         if not isinstance(d, dict):
             raise DrawError(f"each shape must be an object, got {d!r}")
         kind = d.get("type")
+        color = parse_color(d.get("color"))
         if kind == "rect":
-            fill = d.get("fill", "#000")
-            out.append(
-                Rect(
-                    _num(d, "x0"), _num(d, "y0"), _num(d, "x1"), _num(d, "y1"),
-                    fill=None if fill in (None, "none", "") else parse_color(fill),
-                    color=parse_color(d.get("color")),
-                    width=_num(d, "width", 0.5),
-                )
-            )  # fmt: skip
+            box = (_num(d, "x0"), _num(d, "y0"), _num(d, "x1"), _num(d, "y1"))
+            out.append(Rect(*box, fill=_fill(d, "#000"), color=color, width=_num(d, "width", 0.5)))
         elif kind == "line":
-            out.append(
-                Line(
-                    _num(d, "x0"), _num(d, "y0"), _num(d, "x1"), _num(d, "y1"),
-                    color=parse_color(d.get("color")), width=_num(d, "width", 1.5),
-                )
-            )  # fmt: skip
+            ends = (_num(d, "x0"), _num(d, "y0"), _num(d, "x1"), _num(d, "y1"))
+            out.append(Line(*ends, color=color, width=_num(d, "width", 1.5)))
         elif kind == "polygon":
-            fill = d.get("fill")
             out.append(
-                Polygon(
-                    _points(d),
-                    fill=None if fill in (None, "none", "") else parse_color(fill),
-                    color=parse_color(d.get("color")),
-                    width=_num(d, "width", 1.0),
-                )
+                Polygon(_points(d), fill=_fill(d, None), color=color, width=_num(d, "width", 1.0))
             )
         elif kind == "stroke":
-            out.append(
-                Stroke(_points(d), color=parse_color(d.get("color")), width=_num(d, "width", 1.5))
-            )
+            out.append(Stroke(_points(d), color=color, width=_num(d, "width", 1.5)))
         elif kind == "text":
             text = d.get("text")
-            if not isinstance(text, str) or not text or len(text) > MAX_TEXT:
+            if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT:
                 raise DrawError(f"'text' must be 1-{MAX_TEXT} characters in {d}")
+            if "\n" in text:
+                raise DrawError("one line per text shape; use one shape per line")
             size = _num(d, "size", 10.0)
             if not 2 <= size <= 200:
                 raise DrawError(f"'size' must be 2-200 in {d}")
-            box = None
-            if "box_width" in d or "box_height" in d:
-                box = (_num(d, "box_width", 0) or 0.0, _num(d, "box_height", 0) or 0.0)
+            align = d.get("align", "left")
+            if align not in ("left", "center", "right"):
+                raise DrawError(f"'align' must be left, center or right in {d}")
             out.append(
                 Text(
-                    _num(d, "x"), _num(d, "y"), text, size=size, bold=bool(d.get("bold")),
-                    color=parse_color(d["color"]) if d.get("color") else None, box=box,
+                    _num(d, "x"),
+                    _num(d, "y"),
+                    text,
+                    size=size,
+                    align=align,
+                    bold=bool(d.get("bold")),
+                    color=parse_color(d["color"]) if d.get("color") else None,
                 )
-            )  # fmt: skip
+            )
         else:
             raise DrawError(f"unknown shape type {kind!r}: use rect, line, polygon, stroke or text")
         if len(out) > MAX_MARKS:
             raise DrawError(f"at most {MAX_MARKS} shapes per call")
     return out
+
+
+def format_id(oid: Id) -> str:
+    return f"{oid[0]}:{oid[1]}"
+
+
+def parse_id(text: str) -> Id:
+    try:
+        site, ts = (int(p) for p in text.split(":"))
+    except ValueError as e:
+        raise DrawError(f"ids look like '0:58' (site:timestamp), got {text!r}") from e
+    if not (0 <= site <= 0xFFFF and 0 <= ts <= 0xFFFFFFFF):
+        raise DrawError(f"id out of range: {text!r}")
+    return site, ts
 
 
 # --- FlatBuffers encoding ------------------------------------------------------------------
@@ -269,11 +310,13 @@ class _Ops:
     ts: int  # next Lamport timestamp
     page: SeqId
     now_ms: int
+    family: str = "Inter"  # the note's default font
     b: flatbuffers.Builder = field(default_factory=lambda: flatbuffers.Builder(1024))
     ops: list[int] = field(default_factory=list)
-    ids: list[tuple[int, int]] = field(default_factory=list)
+    ids: list[Id] = field(default_factory=list)  # every op written
+    entities: list[Id] = field(default_factory=list)  # what they created: erasable by id
 
-    def _op(self, tag: int, payload: int) -> tuple[int, int]:
+    def _op(self, tag: int, payload: int) -> Id:
         b, oid = self.b, (self.site, self.ts)
         self.ts += 1
         b.StartObject(6)
@@ -285,7 +328,7 @@ class _Ops:
         self.ids.append(oid)
         return oid
 
-    def shape(self, origin, kind: int, definition: int, color, width, fill=None) -> None:
+    def _shape(self, origin, kind: int, definition: int, color, width, fill=None) -> None:
         b = self.b
         b.StartObject(13)
         b.PrependStructSlot(0, _seq_id(b, self.page), 0)
@@ -297,7 +340,7 @@ class _Ops:
         b.PrependFloat32Slot(10, width, -1.0)
         if fill:
             b.PrependStructSlot(11, _color(b, fill), 0)
-        self._op(CREATE_SHAPE, b.EndObject())
+        self.entities.append(self._op(CREATE_SHAPE, b.EndObject()))
 
     def polygon(self, points, color, width, fill) -> None:
         b = self.b
@@ -309,16 +352,14 @@ class _Ops:
         vec = b.EndVector()
         b.StartObject(1)
         b.PrependUOffsetTRelativeSlot(0, vec, 0)
-        self.shape((ox, oy), POLYGON, b.EndObject(), color, width, fill)
+        self._shape((ox, oy), POLYGON, b.EndObject(), color, width, fill)
 
     def line(self, m: Line) -> None:
         b = self.b
         b.StartObject(5)
         b.PrependStructSlot(0, _point(b, 0.0, 0.0), 0)
         b.PrependStructSlot(3, _point(b, m.x1 - m.x0, m.y1 - m.y0), 0)
-        if m.arrow:
-            b.PrependInt8Slot(4, m.arrow, 0)
-        self.shape((m.x0, m.y0), LINE, b.EndObject(), m.color, m.width)
+        self._shape((m.x0, m.y0), LINE, b.EndObject(), m.color, m.width)
 
     def stroke(self, m: Stroke) -> None:
         b = self.b
@@ -331,23 +372,25 @@ class _Ops:
         b.PrependStructSlot(7, _color(b, m.color), 0)
         b.PrependFloat32Slot(8, m.width, -1.0)
         b.PrependUOffsetTRelativeSlot(9, path, 0)
-        self._op(CREATE_INK, b.EndObject())
+        self.entities.append(self._op(CREATE_INK, b.EndObject()))
 
     def text(self, m: Text) -> None:
         b = self.b
-        w, h = m.box or (max(m.size, 0.62 * m.size * len(m.text) + 4), 1.3 * m.size + 2)
+        x, y, w, h = m.box(self.family)
         b.StartObject(7)
         b.PrependInt8Slot(0, 0, -1)  # a text block
         b.PrependStructSlot(2, _seq_id(b, self.page), 0)
-        b.PrependStructSlot(3, _point(b, m.x, m.y), 0)
+        b.PrependStructSlot(3, _point(b, x, y), 0)
         b.PrependStructSlot(6, _point(b, w, h), 0)
         block = self._op(CREATE_BLOCK, b.EndObject())
+        self.entities.append(block)
         s = b.CreateString(m.text)
         b.StartObject(3)
         b.PrependUOffsetTRelativeSlot(1, s, 0)
         b.PrependStructSlot(2, _id(b, *block), 0)
         ins = self._op(INSERT_STRING, b.EndObject())
-        # style the whole string: size (field 8: {0: float}), bold (3), colour (9)
+        first, last = (ins[0], ins[1], 0), (ins[0], ins[1], len(m.text) - 1)
+        # the whole string's style: size (field 8: {0: float}), bold (3), colour (9)
         subs: list[tuple[int, int]] = []
         b.StartObject(1)
         b.PrependFloat32Slot(0, m.size, -1.0)
@@ -360,14 +403,23 @@ class _Ops:
             b.StartObject(1)
             b.PrependStructSlot(0, _color(b, m.color), 0)
             subs.append((9, b.EndObject()))
-        n = len(m.text)  # characters, as InsertString numbers them
         b.StartObject(10)
-        b.PrependStructSlot(0, _boundary(b, (ins[0], ins[1], 0), 0), 0)
-        b.PrependStructSlot(1, _boundary(b, (ins[0], ins[1], n - 1), 1), 0)
+        b.PrependStructSlot(0, _boundary(b, first, 0), 0)
+        b.PrependStructSlot(1, _boundary(b, last, 1), 0)
         b.PrependStructSlot(2, _id(b, *block), 0)
         for fid, off in subs:
             b.PrependUOffsetTRelativeSlot(fid, off, 0)
         self._op(MODIFY_STYLE, b.EndObject())
+
+    def delete(self, ids: list[Id]) -> None:
+        b = self.b
+        b.StartVector(8, len(ids), 4)
+        for s, t in reversed(ids):
+            _id(b, s, t)
+        vec = b.EndVector()
+        b.StartObject(4)
+        b.PrependUOffsetTRelativeSlot(0, vec, 0)
+        self._op(DELETE_ENTITIES, b.EndObject())
 
     def add(self, m: Mark) -> None:
         match m:
@@ -415,7 +467,11 @@ def schema_version(buf: bytes) -> int | None:
 
 def max_timestamp(buf: bytes) -> int:
     root = _root(buf)
-    return max((op.id(0) or (0, 0))[1] for op in root.tables(0)) if root._vec(0)[1] else 0
+    return max(((op.id(0) or (0, 0))[1] for op in root.tables(0)), default=0)
+
+
+def op_ids(buf: bytes) -> set[Id]:
+    return {oid for op in _root(buf).tables(0) if (oid := op.id(0))}
 
 
 def _pad(out: bytearray) -> None:
@@ -453,28 +509,55 @@ def append(old: bytes, fresh: bytes) -> bytes:
 @dataclass
 class Plan:
     log: bytes  # the new change log
-    ids: list[tuple[int, int]]  # the new ops' ids
+    ids: list[Id]  # every new op's id
+    entities: list[Id]  # the shapes, inks and text boxes created (erase these)
     page_id: SeqId
     page_size: tuple[float, float]
 
 
-def plan(note_id: str, log: bytes, page: int, marks: list[Mark], site: int) -> Plan:
-    """The change log with `marks` drawn on 1-based `page`, as ops from `site`."""
+def _check(log: bytes) -> None:
     version = schema_version(log)
     if version not in KNOWN_SCHEMAS:
         raise DrawError(
             f"this note's log has schema version {version}, which this version can't write "
             f"(knows {sorted(KNOWN_SCHEMAS)}); refusing rather than guessing"
         )
+
+
+def plan(
+    note_id: str, log: bytes, page: int, marks: list[Mark], site: int, erase: Iterable[Id] = ()
+) -> Plan:
+    """The change log with `marks` drawn on 1-based `page` (and the entities `erase` deleted
+    first), as ops from `site`."""
+    _check(log)
+    erase = list(erase)
     note = decode_local(note_id, log)
     if not 1 <= page <= len(note.pages):
         raise DrawError(f"the note has {len(note.pages)} pages; ask for 1-{len(note.pages)}")
     target = note.pages[page - 1]
-    ops = _Ops(site, max_timestamp(log) + 1, target.id, int(time.time() * 1000))
+    ops = _Ops(site, max_timestamp(log) + 1, target.id, int(time.time() * 1000), note.font[0])
+    if erase:
+        known = op_ids(log)
+        if missing := [format_id(i) for i in erase if i not in known]:
+            raise DrawError(f"no such items in this note: {', '.join(missing)}")
+        ops.delete(list(erase))
     for m in marks:
         ops.add(m)
-    return Plan(append(log, ops.finish()), ops.ids, target.id, (target.width, target.height))
+    if not ops.ops:
+        raise DrawError("nothing to draw or erase")
+    return Plan(
+        append(log, ops.finish()), ops.ids, ops.entities, target.id, (target.width, target.height)
+    )
 
+
+def plan_erase(note_id: str, log: bytes, ids: list[Id], site: int) -> Plan:
+    """The change log with the shapes, inks or text boxes `ids` deleted (one DeleteEntities op,
+    which the app's undo also uses)."""
+    _check(log)
+    return plan(note_id, log, 1, [], site, erase=ids)
+
+
+# --- writing ------------------------------------------------------------------------------
 
 _backed_up: list[Path] = []  # this process's backup, made before its first write
 
@@ -485,7 +568,7 @@ def _count_files(root: Path) -> int:
 
 def backup() -> Path:
     """An APFS clone of the app's whole `Data/Library` under the cache dir, once per process;
-    raises if the copy's file count differs from the original's."""
+    raises if the copy is missing files."""
     if _backed_up:
         return _backed_up[0]
     src = local.library_dir()
@@ -493,7 +576,7 @@ def backup() -> Path:
     dst.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(["/bin/cp", "-c", "-R", str(src), str(dst)], check=True, capture_output=True)
     want, got = _count_files(src), _count_files(dst)
-    if got < want:  # the app may add a file between the two walks, never remove many
+    if got < want - 5:  # the app may add or remove a scratch file between the two walks
         raise OSError(f"backup at {dst} has {got} files, the library {want}")
     _backed_up.append(dst)
     return dst
@@ -501,8 +584,6 @@ def backup() -> Path:
 
 def site_for(note_id: str) -> int:
     """This Mac's site for the note (`note_metadata.editorSite`), from a database snapshot."""
-    import uuid
-
     with local.snapshot() as con:
         row = con.execute(
             "SELECT editorSite FROM note_metadata WHERE id = ?", (uuid.UUID(note_id).bytes,)
@@ -514,10 +595,14 @@ def site_for(note_id: str) -> int:
     return int(row[0])
 
 
+def log_path(note_id: str) -> Path:
+    return local.data_dir() / "notes" / str(uuid.UUID(note_id)).upper()
+
+
 def write_log(note_id: str, expected: bytes, new: bytes) -> Path:
     """Replace the note's change log with `new`, if it still holds `expected` (the app may have
     written it since it was read). Written to a temporary file beside it, then renamed."""
-    path = local.data_dir() / "notes" / note_id.upper()
+    path = log_path(note_id)
     if path.read_bytes() != expected:
         raise DrawError("the note changed while drawing was planned; try again")
     tmp = path.with_name(f".{path.name}.notability-mcp")
@@ -527,18 +612,3 @@ def write_log(note_id: str, expected: bytes, new: bytes) -> Path:
         raise OSError("the change log didn't read back as written")
     decode_local(note_id, new)  # still decodes
     return path
-
-
-def delete_op(note_id: str, log: bytes, ids: list[tuple[int, int]], site: int) -> bytes:
-    """The log with one DeleteEntities op removing the entities `ids` (shapes, inks, blocks)."""
-    b = flatbuffers.Builder(256)
-    b.StartVector(8, len(ids), 4)
-    for s, t in reversed(ids):
-        _id(b, s, t)
-    vec = b.EndVector()
-    b.StartObject(4)
-    b.PrependUOffsetTRelativeSlot(0, vec, 0)
-    payload = b.EndObject()
-    ops = _Ops(site, max_timestamp(log) + 1, (0, 0, 0), int(time.time() * 1000), b=b)
-    ops._op(DELETE_ENTITIES, payload)
-    return append(log, ops.finish())
