@@ -223,7 +223,7 @@ are fenced as untrusted data, and titles and snippets in structured results are 
 | `NOTABILITY_MCP_ALLOW_INK_WRITES` | unset | `1` registers `notability_draw`, `notability_draw_sleep_row` and `notability_erase` |
 | `NOTABILITY_MCP_ALLOW_IMPORT` | unset | `1` registers `notability_import_pdf` |
 | `NOTABILITY_MCP_ALLOW_NOTE_ADMIN` | unset | `1` registers `notability_rename_note`, `notability_delete_note`, `notability_restore_note` and `notability_move_note` |
-| `NOTABILITY_MCP_TOKEN_FROM_APP` | `1` | `0` stops the note admin tools from using the Mac app's own session when there's no `NOTABILITY_TOKEN` or keychain token |
+| `NOTABILITY_MCP_TOKEN_FROM_APP` | `0` | `1` lets the note admin tools fall back to the Mac app's own session when there's no `NOTABILITY_TOKEN` or keychain token (off by default; prefer `notability-mcp login`) |
 
 The index is stored in `~/Library/Application Support/notability-mcp` on macOS,
 `%LOCALAPPDATA%\notability-mcp` on Windows and `~/.local/share/notability-mcp` on Linux.
@@ -285,10 +285,10 @@ the server within seconds.
   `~/Library/Caches/notability-mcp/backups/<time>-<action>-<id>/`. Each result says how to
   undo it.
 - **Session:** these tools need the user's Notability session, unlike the read tools:
-  `NOTABILITY_TOKEN`, else the keychain token from `notability-mcp login`, else the session
-  the signed-in Mac app keeps for notability.com (its `nb-auth-token` cookie, read from the
-  app's container; Full Disk Access, as for the local source). The token is only sent to
-  notability.com. Set `NOTABILITY_MCP_TOKEN_FROM_APP=0` to never read it from the app.
+  `NOTABILITY_TOKEN`, else the keychain token from `notability-mcp login` (recommended). Only
+  if you set `NOTABILITY_MCP_TOKEN_FROM_APP=1` will they fall back to the session the signed-in
+  Mac app keeps for notability.com (its `nb-auth-token` cookie, read from the app's container).
+  The token is only sent to notability.com.
 - `notability_list_notes` and search show the change after the next `notability-mcp sync`.
 
 ## Limitations

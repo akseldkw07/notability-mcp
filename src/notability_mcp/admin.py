@@ -104,7 +104,7 @@ def app_session_token(path: Path | None = None) -> str | None:
 
 def session_token() -> str:
     """NOTABILITY_TOKEN, else the token `notability-mcp login` stored in the keychain, else the
-    Mac app's own session (unless NOTABILITY_MCP_TOKEN_FROM_APP=0)."""
+    Mac app's own session, but only if NOTABILITY_MCP_TOKEN_FROM_APP=1 (off by default)."""
     if env := os.environ.get("NOTABILITY_TOKEN"):
         return env
     try:
@@ -114,12 +114,12 @@ def session_token() -> str:
             return stored
     except Exception:  # no keychain (e.g. headless Linux): fall through
         pass
-    from_app = os.environ.get("NOTABILITY_MCP_TOKEN_FROM_APP", "1") != "0"
+    from_app = os.environ.get("NOTABILITY_MCP_TOKEN_FROM_APP", "0") == "1"
     if from_app and (token := app_session_token()):
         return token
     raise AdminError(
-        "No Notability session: run `notability-mcp login`, set NOTABILITY_TOKEN, or sign in "
-        "to the Notability Mac app."
+        "No Notability session: run `notability-mcp login` (stores your token in the keychain) "
+        "or set NOTABILITY_TOKEN."
     )
 
 

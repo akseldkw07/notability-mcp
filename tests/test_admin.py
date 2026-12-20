@@ -231,18 +231,23 @@ def test_the_apps_session_cookie_is_found_unless_expired(tmp_path):
     assert admin.app_session_token(path) is None
 
 
-def test_token_order_env_then_keychain_then_app(monkeypatch, tmp_path):
+def test_token_order_env_then_keychain_then_app_only_if_opted_in(monkeypatch, tmp_path):
     import keyring
 
     monkeypatch.setattr(admin, "app_session_token", lambda: "from-app")
     monkeypatch.setattr(keyring, "get_password", lambda s, u: None)
+    monkeypatch.delenv("NOTABILITY_MCP_TOKEN_FROM_APP", raising=False)
     monkeypatch.setenv("NOTABILITY_TOKEN", "from-env")
     assert admin.session_token() == "from-env"
     monkeypatch.delenv("NOTABILITY_TOKEN")
-    assert admin.session_token() == "from-app"
+    # the app's cookie is off by default
+    with pytest.raises(admin.AdminError, match="No Notability session"):
+        admin.session_token()
     monkeypatch.setattr(keyring, "get_password", lambda s, u: "from-keychain")
     assert admin.session_token() == "from-keychain"
     monkeypatch.setattr(keyring, "get_password", lambda s, u: None)
+    monkeypatch.setenv("NOTABILITY_MCP_TOKEN_FROM_APP", "1")
+    assert admin.session_token() == "from-app"
     monkeypatch.setenv("NOTABILITY_MCP_TOKEN_FROM_APP", "0")
     with pytest.raises(admin.AdminError, match="No Notability session"):
         admin.session_token()
