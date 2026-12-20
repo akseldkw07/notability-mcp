@@ -2,7 +2,10 @@
 
 The Notability wire format knowledge in `src/notability_mcp/bundle.py` (field ids, op layout,
 ink path encoding) and the test fixtures in `tests/fixtures/` (`synthetic_bundle.bin`,
-`25_ink_pen.json`, `26_ink_add_path.json`) come from
+`25_ink_pen.json`, `26_ink_add_path.json`), and the library mutations, op-log append and
+rename op used by `src/notability_mcp/admin.py` and `api.py` (`deleteNote`, `undeleteNote`,
+`modifyNote.moveToFolder`, `SetMetadata.title`, `PUT /collab-api/note/<id>/append`, the
+`change` / `change-ack` exchange) come from
 [notability-cli](https://github.com/Zpankz/notability-cli) at commit `d49dc45`:
 
 ```

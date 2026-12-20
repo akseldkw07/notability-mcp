@@ -196,6 +196,10 @@ On a library of 770 notes (17,845 pages), the first local sync took 96 s.
 | `notability_draw_sleep_row` | Fills in one row of a CBT-I sleep diary page: blocked half hours, resting diagonals, ↓/↑, letters, date, total. Same flag |
 | `notability_erase` | Removes items drawn earlier, by the ids `notability_draw` returned. Same flag |
 | `notability_import_pdf` | Imports a PDF as a new note through the app's own Import sheet (title, folder), and returns its id. Only with `NOTABILITY_MCP_ALLOW_IMPORT=1` |
+| `notability_rename_note` | Renames a note (see [Renaming, deleting and moving notes](#renaming-deleting-and-moving-notes)). Only with `NOTABILITY_MCP_ALLOW_NOTE_ADMIN=1` |
+| `notability_delete_note` | Moves a note to Recently Deleted; never deletes permanently. Same flag |
+| `notability_restore_note` | Brings a note back from Recently Deleted. Same flag |
+| `notability_move_note` | Moves a note into another folder (by title, `Parent/Child` path or id). Same flag |
 
 All are read-only except `notability_export_note_pdf`, which writes a file (never inside
 Notability, never over an existing file unless asked), `notability_open_note`, which changes
@@ -218,6 +222,8 @@ are fenced as untrusted data, and titles and snippets in structured results are 
 | `NOTABILITY_MCP_OPEN_COMMAND` | `/usr/bin/open` | What `notability_open_note` runs |
 | `NOTABILITY_MCP_ALLOW_INK_WRITES` | unset | `1` registers `notability_draw`, `notability_draw_sleep_row` and `notability_erase` |
 | `NOTABILITY_MCP_ALLOW_IMPORT` | unset | `1` registers `notability_import_pdf` |
+| `NOTABILITY_MCP_ALLOW_NOTE_ADMIN` | unset | `1` registers `notability_rename_note`, `notability_delete_note`, `notability_restore_note` and `notability_move_note` |
+| `NOTABILITY_MCP_TOKEN_FROM_APP` | `0` | `1` lets the note admin tools fall back to the Mac app's own session when there's no `NOTABILITY_TOKEN` or keychain token (off by default; prefer `notability-mcp login`) |
 
 The index is stored in `~/Library/Application Support/notability-mcp` on macOS,
 `%LOCALAPPDATA%\notability-mcp` on Windows and `~/.local/share/notability-mcp` on Linux.
@@ -250,10 +256,40 @@ format.
   note", Import); then finds the new note by the PDF's SHA-512. It needs Accessibility
   permission for whatever runs the server; quitting the app needs permission to send it Apple
   events. Folders are picked by name from those visible in the sheet's folder list.
-- Not possible yet: renaming, moving or trashing notes; adding a PDF's pages to an existing
-  note (the sheet's "Add to existing note" isn't driven). Notability 16.16's App Intents
-  (`CreateNoteIntent`, `UpdateNoteIntent` with name / folder / attachments,
-  `NoteAppendTextIntent`) could do these through a Shortcut the user builds once.
+- Not possible yet: adding a PDF's pages to an existing note (the sheet's "Add to existing
+  note" isn't driven).
+
+## Renaming, deleting and moving notes
+
+Opt-in (`NOTABILITY_MCP_ALLOW_NOTE_ADMIN=1`). These tools make the same requests Notability's
+web app makes for these actions (mapped by
+[notability-cli](https://github.com/Zpankz/notability-cli)), so the change goes through
+Notability's own sync service and reaches every device. Nothing on this Mac is written, no
+window is touched, and the app needn't restart: the running Mac app receives the change from
+the server within seconds.
+
+- **Delete** sends `deleteNote`: the note moves to **Recently Deleted**, where
+  `notability_restore_note` (`undeleteNote`) or the app (Recently Deleted > select > Recover)
+  brings it back. A permanent delete (`permanentlyDeleteNote`) is never sent.
+- **Move** sends `modifyNote{moveToFolder}` into one of the user's own folders.
+- **Rename** appends a `SetMetadata{title}` op to the note's op log
+  (`PUT /collab-api/note/<id>/append`), as the app's rename does: titles live in the op log,
+  not the library. The op goes after the newest op on the server and in the Mac app's log.
+- **Guards:** each call reads the live library first: the note must exist and be the user's
+  own (shared notes are refused), and not already be in the asked-for state. The result
+  echoes the note's title and folder, and `dry_run=True` stops there. The server must
+  acknowledge the change (a rejection is an error), and the library is read again to report
+  `verified`.
+- **Backups:** before sending, the note's library entry, its op log from the server (rename)
+  and the Mac app's change log for it are saved under
+  `~/Library/Caches/notability-mcp/backups/<time>-<action>-<id>/`. Each result says how to
+  undo it.
+- **Session:** these tools need the user's Notability session, unlike the read tools:
+  `NOTABILITY_TOKEN`, else the keychain token from `notability-mcp login` (recommended). Only
+  if you set `NOTABILITY_MCP_TOKEN_FROM_APP=1` will they fall back to the session the signed-in
+  Mac app keeps for notability.com (its `nb-auth-token` cookie, read from the app's container).
+  The token is only sent to notability.com.
+- `notability_list_notes` and search show the change after the next `notability-mcp sync`.
 
 ## Limitations
 

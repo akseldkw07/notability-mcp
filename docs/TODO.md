@@ -3,7 +3,8 @@
 What's planned for this fork, after the port from the TypeScript server (see
 [history/](history/) for how the fork came about). Tools are read-only with respect to
 Notability, except the opt-in write tools (`NOTABILITY_MCP_ALLOW_INK_WRITES`,
-`NOTABILITY_MCP_ALLOW_IMPORT`; see the README's "Writing to notes").
+`NOTABILITY_MCP_ALLOW_IMPORT`, `NOTABILITY_MCP_ALLOW_NOTE_ADMIN`; see the README's "Writing to
+notes" and "Renaming, deleting and moving notes").
 
 ## Tools
 
@@ -21,11 +22,13 @@ Notability, except the opt-in write tools (`NOTABILITY_MCP_ALLOW_INK_WRITES`,
    are re-imported and inserted next to the pages they replace): check, from the note's page
    order and the PDF assets of each page, that every revised page sits next to the page it
    replaces and the replaced page is gone. Needs item 3's page data.
-5. **Notes by App Intents.** Notability 16.16 has `CreateNoteIntent` (name, content,
-   attachments, folder), `UpdateNoteIntent` (rename, move to a folder, add attachments) and
-   `NoteAppendTextIntent`, visible to Shortcuts. With a Shortcut the user builds once
-   (`shortcuts run ... --input-path`), these would rename and move notes and maybe add a
-   PDF to an existing note; there's no intent to trash a note.
+5. **Note admin, the rest.** Rename, delete (to Recently Deleted), restore and move are done
+   through the web sync service (see Done). Still open: favourite (`modifyNote{isFavorited}`),
+   create an empty note, duplicate, and folder create/rename, all mapped by notability-cli.
+   Also: run `sync --source local` after a change so list/search show it at once, and a
+   `notability_list_deleted_notes` tool (the library has `deletedAt`). App Intents
+   (`UpdateNoteIntent`: name, folder) were the other candidate but need a Shortcut the user
+   builds, and have no trash intent.
 6. **Drawing: measure text boxes.** `draw.TEXT_INSET` (3.5) and the box's line metrics were
    measured by eye on one note; `text.BOX_PADDING` (0, used by the renderer) disagrees.
    Measure both on an app export of a note with written text boxes, and make them one value.
@@ -36,7 +39,9 @@ Notability, except the opt-in write tools (`NOTABILITY_MCP_ALLOW_INK_WRITES`,
    form's).
 8. **Drawing without a restart.** The running app holds a note's ops in memory and only
    reads its log at launch. Sending the ops through Notability's server (as its web app does)
-   would show them live, but needs the user's token and writes through the private web API.
+   would show them live. The rename tool now does exactly this for one op
+   (`api.append_ops`, the note's editor site from its bundle), and the running app picked it
+   up in seconds, so the draw tools could move to it too and stop quitting the app.
 9. **Google Drive.** Probably no tool: export to a local folder, then upload with a Google Drive
    connector, or export straight into a Google Drive for desktop folder
    (`~/Library/CloudStorage/GoogleDrive-<account>/My Drive/`). Sharing would need the Drive API
@@ -94,6 +99,14 @@ anything bigger than a fix:
 7. `feat(render): shapes, paper and typed text`, with the parity check that measured them.
 
 ## Done
+
+- **Note admin tools** (December 2026, Notability 16.16): `notability_rename_note`,
+  `notability_delete_note` (Recently Deleted only), `notability_restore_note`,
+  `notability_move_note`, through the web sync service with the user's session (library
+  mutations on `/metadata`; a `SetMetadata{title}` op appended to the op log). Tested live: a
+  scratch note renamed, moved out and back, deleted, restored and deleted again; each change
+  showed in the server's library and, within seconds and without a restart, in the running
+  Mac app's database.
 
 - **Write tools** (December 2026, Notability 16.16): `notability_draw`,
   `notability_draw_sleep_row`, `notability_erase` (change-log ops written with the app quit,
