@@ -10,7 +10,7 @@ import uuid
 from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Image
@@ -24,6 +24,9 @@ from notability_mcp.bundle import Note, decode_bundle, decode_local
 from notability_mcp.render import MAX_EDGE, render_page, spill_onto
 from notability_mcp.text import page_spans
 from notability_mcp.untrusted import create_fence, neutralize_text
+
+if TYPE_CHECKING:
+    from notability_mcp import admin
 
 # Handwriting text is OCR, PDFs and transcripts come from elsewhere, and titles are whatever a
 # note was named: any of it can carry instructions aimed at the model.
@@ -1095,7 +1098,108 @@ def add_import(app: MCPServer) -> None:
         return ImportedNote(note_id=got.note_id, title=_clean(got.title), folder=_clean(got.folder))
 
 
+class NoteChange(BaseModel):
+    action: Literal["rename", "delete", "restore", "move"]
+    note_id: str
+    title: str = Field(description="The note's title before the change")
+    folder: str | None = Field(description="Its folder before the change")
+    dry_run: bool
+    done: bool = Field(description="The server acknowledged the change")
+    verified: bool | None = Field(
+        description="The library, read again from the server, shows the change; null on a "
+        "dry run. false means it was acknowledged but not visible yet"
+    )
+    detail: str
+    after: dict | None = Field(description="title, folder and trashed as the server now has it")
+    backup: str | None = Field(description="Where what was changed was saved first")
+    undo: str | None = Field(description="How to undo it")
+    notice: str | None = None
+
+
+SYNC_NOTICE = (
+    "Notability syncs the change to the user's devices. notability_list_notes and search show "
+    "it after the next `notability-mcp sync`."
+)
+
+
+def _changed(r: "admin.Result") -> NoteChange:
+    def clean(d: dict) -> dict:
+        return {k: _clean(v) if isinstance(v, str) else v for k, v in d.items()}
+
+    return NoteChange(
+        action=r.action,  # type: ignore[arg-type]
+        note_id=r.note_id,
+        title=_clean(r.title) or "",
+        folder=_clean(r.folder),
+        dry_run=r.dry_run,
+        done=r.done,
+        verified=r.verified,
+        detail=_clean(r.detail) or "",
+        after=clean(r.after) if r.after else None,
+        backup=r.backup,
+        undo=_clean(r.undo),
+        notice=None if r.dry_run else SYNC_NOTICE,
+    )
+
+
+DRY_RUN = Field(description="Check and describe the change without making it")
+
+
+def add_note_admin(app: MCPServer) -> None:
+    """Register the tools that rename, trash, restore and move notes: opt-in. They go through
+    Notability's own sync service with the user's session (see admin.py), not the local index."""
+    from notability_mcp import admin, api
+
+    def run(action, *args) -> NoteChange:
+        try:
+            return _changed(action(*args))
+        except (admin.AdminError, api.ApiError, OSError) as e:
+            raise ToolError(str(e)) from e
+
+    renames = ToolAnnotations(
+        read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=True
+    )
+    trashes = ToolAnnotations(
+        read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=True
+    )
+
+    @app.tool(name="notability_rename_note", title="Rename a note", annotations=renames)
+    def rename_note(
+        note_id: str,
+        title: Annotated[str, Field(description="The new title")],
+        dry_run: Annotated[bool, DRY_RUN] = False,
+    ) -> NoteChange:
+        """Rename a note, as renaming it in the app does. Synced to all the user's devices."""
+        return run(admin.rename, note_id, title, dry_run)
+
+    @app.tool(name="notability_delete_note", title="Delete a note", annotations=trashes)
+    def delete_note(note_id: str, dry_run: Annotated[bool, DRY_RUN] = False) -> NoteChange:
+        """Delete a note: it moves to Notability's Recently Deleted, from which
+        notability_restore_note (or the app) brings it back. Never deletes permanently.
+        Confirm the title with the user (dry_run=True shows it) before deleting."""
+        return run(admin.trash, note_id, dry_run)
+
+    @app.tool(name="notability_restore_note", title="Restore a deleted note", annotations=renames)
+    def restore_note(note_id: str, dry_run: Annotated[bool, DRY_RUN] = False) -> NoteChange:
+        """Bring a note back from Recently Deleted to its folder."""
+        return run(admin.restore, note_id, dry_run)
+
+    @app.tool(name="notability_move_note", title="Move a note", annotations=renames)
+    def move_note(
+        note_id: str,
+        folder: Annotated[
+            str,
+            Field(description="Folder title, 'Parent/Child' path or folder id (from list results)"),
+        ],
+        dry_run: Annotated[bool, DRY_RUN] = False,
+    ) -> NoteChange:
+        """Move a note into another folder."""
+        return run(admin.move, note_id, folder, dry_run)
+
+
 if os.environ.get("NOTABILITY_MCP_ALLOW_INK_WRITES") == "1":
     add_ink_writes(mcp)
+if os.environ.get("NOTABILITY_MCP_ALLOW_NOTE_ADMIN") == "1":
+    add_note_admin(mcp)
 if os.environ.get("NOTABILITY_MCP_ALLOW_IMPORT") == "1":
     add_import(mcp)
