@@ -8,6 +8,10 @@ Mac's site for the note (`note_metadata.editorSite`), timestamps after the newes
 and no serverTime: the app treats them as its own ops that the server hasn't acknowledged yet,
 and uploads them when it next loads the note from disk (at launch; see `appctl`).
 
+The schema version is a gate, not an encoding: it is the newest format the app that saved the
+log knows, and a reader refuses a log newer than its own (see KNOWN_SCHEMAS). A log keeps its
+version when ops are added to it: this module never upgrades or downgrades one.
+
 Appending never rewrites the existing ops: the old log is kept byte for byte after a new root
 and ops vector (FlatBuffers offsets are relative, so a block moved as a whole stays valid).
 
@@ -35,8 +39,14 @@ type Id = tuple[int, int]
 CREATE_INK, CREATE_SHAPE, CREATE_BLOCK, INSERT_STRING, MODIFY_STYLE = 15, 18, 22, 8, 12
 DELETE_ENTITIES = 25
 LINE, POLYGON = 1, 2
-SCHEMA_VERSION = 24  # root field 1 of the logs this was written against (Notability 16.16)
-KNOWN_SCHEMAS = {24}
+# Schema versions (root field 1) of the logs the ops written here are known to be right for:
+# 24 (Notability 16.16) and 27 (16.16.1, and the web app 26.52.1, whose own code has
+# `current = 27` and refuses anything newer). Everything 25-27 added is appended: fields after
+# the old ones (CreateBlock.table/sticky, CreateInk/CreateShape fill effects, Paper.flairColor,
+# DeleteEntities.tableAxisDeletes) and op types after 33 (tables, inline blocks). Every older
+# field id, op tag and struct is unchanged, so the same ops are valid in both. Other versions
+# are refused until someone has checked them the same way.
+KNOWN_SCHEMAS = frozenset({24, 27})
 _ALIGN = 16  # blocks are placed at offsets aligned to this (u64 fields need 8)
 
 # Text boxes, as the app draws them (Notability 16.16, measured by eye on one note): the text
@@ -437,8 +447,8 @@ class _Ops:
             case Text():
                 self.text(m)
 
-    def finish(self) -> bytes:
-        """The new ops alone, as an OpsBundle."""
+    def finish(self, schema: int) -> bytes:
+        """The new ops alone, as an OpsBundle with schema version `schema`."""
         b = self.b
         b.StartVector(4, len(self.ops), 4)
         for off in reversed(self.ops):
@@ -446,7 +456,7 @@ class _Ops:
         vec = b.EndVector()
         b.StartObject(2)
         b.PrependUOffsetTRelativeSlot(0, vec, 0)
-        b.PrependUint16Slot(1, SCHEMA_VERSION, 0)
+        b.PrependUint16Slot(1, schema, 0)
         b.Finish(b.EndObject())
         return bytes(b.Output())
 
@@ -479,15 +489,18 @@ def _pad(out: bytearray) -> None:
 
 
 def append(old: bytes, fresh: bytes) -> bytes:
-    """A log holding `old`'s ops then `fresh`'s, both blocks copied unchanged."""
+    """A log holding `old`'s ops then `fresh`'s, both blocks copied unchanged, with `old`'s
+    schema version."""
+    version = schema_version(old)
+    if version is None or schema_version(fresh) != version:
+        raise DrawError(f"can't add schema {schema_version(fresh)} ops to a schema {version} log")
     old_ops, new_ops = _op_positions(old), _op_positions(fresh)
     count = len(old_ops) + len(new_ops)
-    version = schema_version(old)
     head = bytearray()
     head += struct.pack("<I", 12)  # root table at 12
     head += struct.pack("<HHHH", 8, 12, 8, 6)  # vtable at 4: field 0 at +8, field 1 at +6
     # the table: its vtable 8 back, 2 bytes of padding, field 1 (u16), field 0 (offset)
-    head += struct.pack("<iHH", 8, 0, version if version is not None else SCHEMA_VERSION)
+    head += struct.pack("<iHH", 8, 0, version)
     head += struct.pack("<I", 4)  # field 0 at 20: the vector at 24
     head += struct.pack("<I", count)
     vec_at = len(head)
@@ -515,13 +528,15 @@ class Plan:
     page_size: tuple[float, float]
 
 
-def _check(log: bytes) -> None:
+def _check(log: bytes) -> int:
+    """The log's schema version, if it's one whose ops this module knows how to write."""
     version = schema_version(log)
-    if version not in KNOWN_SCHEMAS:
+    if version is None or version not in KNOWN_SCHEMAS:
         raise DrawError(
             f"this note's log has schema version {version}, which this version can't write "
             f"(knows {sorted(KNOWN_SCHEMAS)}); refusing rather than guessing"
         )
+    return version
 
 
 def plan(
@@ -529,7 +544,7 @@ def plan(
 ) -> Plan:
     """The change log with `marks` drawn on 1-based `page` (and the entities `erase` deleted
     first), as ops from `site`."""
-    _check(log)
+    schema = _check(log)
     erase = list(erase)
     note = decode_local(note_id, log)
     if not 1 <= page <= len(note.pages):
@@ -546,14 +561,17 @@ def plan(
     if not ops.ops:
         raise DrawError("nothing to draw or erase")
     return Plan(
-        append(log, ops.finish()), ops.ids, ops.entities, target.id, (target.width, target.height)
+        append(log, ops.finish(schema)),
+        ops.ids,
+        ops.entities,
+        target.id,
+        (target.width, target.height),
     )
 
 
 def plan_erase(note_id: str, log: bytes, ids: list[Id], site: int) -> Plan:
     """The change log with the shapes, inks or text boxes `ids` deleted (one DeleteEntities op,
     which the app's undo also uses)."""
-    _check(log)
     return plan(note_id, log, 1, [], site, erase=ids)
 
 

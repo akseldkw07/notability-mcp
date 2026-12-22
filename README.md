@@ -244,8 +244,11 @@ format.
 - **Before the first write** of each server process, the whole app library
   (`Data/Library`) is cloned to `~/Library/Caches/notability-mcp/backups/<time>/` (an APFS
   clone: instant, no extra space until things change). Delete old ones when you like.
-- **Guards:** a log whose schema version isn't one this version knows (24, Notability 16.16)
-  is refused; the write is skipped if the log changed after it was read; the app is only quit
+- **Schema versions:** each log says which format version it was saved with. 24 (Notability
+  16.16) and 27 (16.16.1) are written, and a log keeps its own version. The app moves a note to
+  its current version when it next saves it, so both occur in one library.
+- **Guards:** a log with any other schema version is refused, before the app is quit, as is a
+  page or item that doesn't exist; the write is skipped if the log changed after it was read; the app is only quit
   once the note's log has been quiet for 2 s.
 - **Coordinates** are page points from the top left, a PDF page's own points (PyMuPDF's).
   Text is placed by its baseline; text-box insets were measured by eye on one note, so check a

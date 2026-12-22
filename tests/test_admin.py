@@ -54,7 +54,8 @@ def _id(b: flatbuffers.Builder, site: int, ts: int) -> int:
 
 
 def note_bundle(site: int, ops: list[tuple[int, int, str]]) -> bytes:
-    """A NoteBundle {2: editorSite, 6: ops} whose ops each set the title."""
+    """A NoteBundle {2: editorSite, 6: ops} whose ops each set the title. Like the server's, it
+    leaves out site 0, the field's default."""
     b = flatbuffers.Builder(512)
     offs = []
     for s, ts, title in ops:
@@ -75,7 +76,7 @@ def note_bundle(site: int, ops: list[tuple[int, int, str]]) -> bytes:
         b.PrependUOffsetTRelative(o)
     vec = b.EndVector()
     b.StartObject(8)
-    b.PrependUint16Slot(2, site, 0xFFFF)  # never the default, so it's always written
+    b.PrependUint16Slot(2, site, 0)
     b.PrependUOffsetTRelativeSlot(6, vec, 0)
     b.Finish(b.EndObject())
     return bytes(b.Output())
@@ -189,6 +190,7 @@ def test_rename_event_is_a_set_metadata_title_op():
 
 def test_bundle_clock_reads_the_editor_site_and_newest_op():
     assert admin.bundle_clock(note_bundle(7, [(0, 4, "a"), (3, 11, "b")])) == (7, 11)
+    assert admin.bundle_clock(note_bundle(0, [(0, 4, "a")])) == (0, 4)  # the note's creator
 
 
 def test_acks_and_naks_are_read():

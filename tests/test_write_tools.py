@@ -19,13 +19,15 @@ def anyio_backend():
     return "asyncio"
 
 
-@pytest.fixture
-def writable(container: Container, monkeypatch) -> list[str]:
-    """The synthetic note with a schema-24 change log, the app stubbed out (not running; any
-    start or quit recorded), and the note's editor site 0."""
-    (container.store / "notes" / LECTURE.upper()).write_bytes(
-        draw._Ops(0, 1, (0, 0, 0), 0).finish()
-    )
+def _empty_log(schema: int) -> bytes:
+    return draw._Ops(0, 1, (0, 0, 0), 0).finish(schema)
+
+
+@pytest.fixture(params=[24, 27])
+def writable(container: Container, monkeypatch, request) -> list[str]:
+    """The synthetic note with an empty change log of each known schema, the app stubbed out
+    (any start or quit recorded), and the note's editor site 0."""
+    (container.store / "notes" / LECTURE.upper()).write_bytes(_empty_log(request.param))
     calls: list[str] = []
     state = {"running": True}
     monkeypatch.setattr(appctl, "running", lambda: state["running"])
@@ -84,6 +86,45 @@ async def test_erase_removes_what_was_drawn(writable):
     assert bad.is_error and "no such items" in bad.content[0].text  # type: ignore[union-attr]
     [page] = decode_local(LECTURE, local.change_log(LECTURE) or b"").pages
     assert page.shapes == []
+
+
+@pytest.mark.anyio
+async def test_a_sleep_row_is_written_and_erased_in_the_notes_own_schema(writable):
+    schema = draw.schema_version(local.change_log(LECTURE) or b"")
+    async with Client(_app(), raise_exceptions=True) as client:
+        drawn = await client.call_tool(
+            "notability_draw_sleep_row",
+            {"note_id": LECTURE, "page": 1, "row": 1, "label": "Mon 1/1", "in_bed": "23:00",
+             "asleep": [["23:30", "02:00"]], "resting": [["02:00", "03:00"]]},
+        )  # fmt: skip
+        out = json.loads(drawn.content[0].text)  # type: ignore[union-attr]
+        [page] = decode_local(LECTURE, local.change_log(LECTURE) or b"").pages
+        assert sorted(s.kind for s in page.shapes) == [LINE] * 2 + [POLYGON] * 5
+        assert len(page.blocks) == 2
+        await client.call_tool("notability_erase", {"note_id": LECTURE, "items": out["items"]})
+    log = local.change_log(LECTURE) or b""
+    [page] = decode_local(LECTURE, log).pages
+    assert page.shapes == [] and page.blocks == []
+    assert draw.schema_version(log) == schema
+
+
+@pytest.mark.anyio
+async def test_refusals_leave_the_app_running_and_the_log_alone(writable, container):
+    line = {"type": "line", "x0": 0, "y0": 0, "x1": 5, "y1": 5}
+    path = container.store / "notes" / LECTURE.upper()
+    known = path.read_bytes()
+    async with Client(_app(), raise_exceptions=False) as client:
+        page = await client.call_tool(
+            "notability_draw", {"note_id": LECTURE, "page": 9, "shapes": [line]}
+        )
+        assert path.read_bytes() == known
+        path.write_bytes(newer := _empty_log(28))
+        schema = await client.call_tool(
+            "notability_draw", {"note_id": LECTURE, "page": 1, "shapes": [line]}
+        )
+    assert page.is_error and schema.is_error
+    assert "schema version 28" in schema.content[0].text  # type: ignore[union-attr]
+    assert path.read_bytes() == newer and writable == []
 
 
 @pytest.mark.anyio
@@ -164,7 +205,7 @@ def test_with_app_closed_restarts_the_app_even_when_the_write_fails(writable):
 
 def test_lines_and_polygons_decode_as_shapes():
     log = draw.plan(
-        "n", draw._Ops(0, 1, (0, 0, 0), 0).finish(), 1,
+        "n", _empty_log(27), 1,
         [draw.Line(0, 0, 3, 4)], site=0,
     ).log  # fmt: skip
     [shape] = decode_local("n", log).pages[0].shapes

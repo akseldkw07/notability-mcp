@@ -53,6 +53,25 @@ overwrites the log from there. The draw tools quit the app first, write, and sta
 (December 2026, Notability 16.16: the app loaded, showed and uploaded the ops). Adding a PDF's
 pages to an existing note is still not done (the Import sheet's "Add to existing note").
 
+### When Notability changes its schema version
+
+Drawing into a note then fails with "schema version N, which this version can't write". Don't
+just add N to `draw.KNOWN_SCHEMAS`; check it, as was done for 27 (December 2026):
+
+1. The web app's JavaScript (`notability.com/app`, the `SharedWorkerEntrypoint` asset) holds the
+   generated FlatBuffers classes and the current version (`e.current=27,e.base=1`; its only use
+   is to refuse newer logs). Compare each table's `add<Field>` slot numbers and defaults, the
+   structs, and the `PayloadUnion` tags with notability-cli's `notability-ops.fbs`: old ones must
+   be unchanged and new ones only appended.
+2. Compare a note's log before and after the app moved it to N (a backup has the old one): every
+   old op should decode the same.
+3. Draw and erase on a scratch note, and check that the app keeps the ops, shows them and
+   uploads them (`serverOpCount` = `totalOpCount`, `op_buffer` empty).
+
+What 25-27 added: tables (`CreateBlock.table`, ops 34-36 and 38, `DeleteEntities.tableAxisDeletes`),
+inline blocks (op 37), sticky notes (`CreateBlock.sticky`), fill effects on ink and shapes,
+`Paper.flairColor`. The reader ignores all of them, so page images leave them out.
+
 ## Rendering
 
 - **Large exports.** `export_note_pdf` renders every page as a 150 dpi image, even PDF pages
@@ -99,6 +118,12 @@ anything bigger than a fix:
 7. `feat(render): shapes, paper and typed text`, with the parity check that measured them.
 
 ## Done
+
+- **Schema version 27** (December 2026, Notability 16.16.1): the draw tools write notes saved by
+  the updated app. The ops are the same as in 24 (see "When Notability changes its schema
+  version"). Tested live on a scratch note the app saved as 27: rectangles, a line, text, a pen
+  stroke and a sleep row drawn, two items erased, the note renamed; the app kept every op and
+  uploaded them.
 
 - **Note admin tools** (December 2026, Notability 16.16): `notability_rename_note`,
   `notability_delete_note` (Recently Deleted only), `notability_restore_note`,
