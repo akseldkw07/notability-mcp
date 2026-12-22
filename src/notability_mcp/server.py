@@ -920,6 +920,8 @@ def _write_marks(
         if apply == "write_only" and appctl.running():
             raise ToolError("Notability is running: use apply='relaunch' (the default).")
         site = draw.site_for(canonical)
+        # anything to refuse (an unknown schema, a bad page or id) is refused before the app is quit
+        draw.plan(canonical, log, page, marks, site, erase=removed)
         draw.backup()
 
         def write() -> "draw.Plan":

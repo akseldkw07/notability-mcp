@@ -1,3 +1,4 @@
+import flatbuffers
 import pytest
 
 from notability_mcp import draw
@@ -5,12 +6,30 @@ from notability_mcp.bundle import LINE, POLYGON, TEXT_BLOCK, decode_local
 from notability_mcp.text import Font, baseline_depth
 
 
-def _empty_log() -> bytes:
-    """A change log with no ops (the note's implicit first page), schema 24."""
-    return draw._Ops(0, 1, (0, 0, 0), 0).finish()
+def _empty_log(schema: int = 24) -> bytes:
+    """A change log with no ops (the note's implicit first page)."""
+    return draw._Ops(0, 1, (0, 0, 0), 0).finish(schema)
 
 
-def test_marks_round_trip_through_the_decoder():
+def _app_log_27() -> bytes:
+    """A made-up schema-27 log using what versions 25-27 added: a text box with the new
+    `sticky` field (22), and an op of a type this package doesn't know (34, ModifyTable)."""
+    ops = draw._Ops(1, 5, (0, 0, 0), 0)
+    b: flatbuffers.Builder = ops.b
+    b.StartObject(23)
+    b.PrependStructSlot(2, draw._seq_id(b, (0, 0, 0)), 0)
+    b.PrependStructSlot(3, draw._point(b, 10.0, 20.0), 0)
+    b.PrependStructSlot(6, draw._point(b, 240.0, 32.0), 0)
+    b.PrependBoolSlot(22, True, False)
+    ops._op(draw.CREATE_BLOCK, b.EndObject())
+    b.StartObject(5)
+    b.PrependStructSlot(0, draw._id(b, 1, 5), 0)
+    ops._op(34, b.EndObject())
+    return ops.finish(27)
+
+
+@pytest.mark.parametrize("schema", [24, 27])
+def test_marks_round_trip_through_the_decoder(schema):
     marks = draw.parse_marks(
         [
             {"type": "rect", "x0": 100, "y0": 300, "x1": 112.95, "y1": 313.8},
@@ -19,7 +38,8 @@ def test_marks_round_trip_through_the_decoder():
             {"type": "stroke", "points": [[1, 2], [3, 4], [5, 2]], "color": "#ff0000"},
         ]
     )
-    p = draw.plan("n", _empty_log(), 1, marks, site=0)
+    p = draw.plan("n", _empty_log(schema), 1, marks, site=0)
+    assert draw.schema_version(p.log) == schema
 
     [page] = decode_local("n", p.log).pages
     rect, line = page.shapes
@@ -42,26 +62,53 @@ def test_marks_round_trip_through_the_decoder():
     assert p.ids == [(0, t) for t in range(1, 7)]
 
 
-def test_appending_keeps_the_old_ops_and_numbers_after_them():
-    first = draw.plan("n", _empty_log(), 1, draw.parse_marks([{"type": "rect", "x0": 0,
+@pytest.mark.parametrize("schema", [24, 27])
+def test_appending_keeps_the_old_ops_and_numbers_after_them(schema):
+    first = draw.plan("n", _empty_log(schema), 1, draw.parse_marks([{"type": "rect", "x0": 0,
                       "y0": 0, "x1": 1, "y1": 1}]), site=3)  # fmt: skip
     second = draw.plan("n", first.log, 1, draw.parse_marks([{"type": "line", "x0": 0,
                        "y0": 0, "x1": 1, "y1": 1}]), site=3)  # fmt: skip
 
     assert second.ids == [(3, first.ids[-1][1] + 1)]
-    assert draw.schema_version(second.log) == 24
+    assert draw.schema_version(second.log) == schema  # never relabelled
     assert len(decode_local("n", second.log).pages[0].shapes) == 2
     assert second.log.find(first.log) > 0  # the old log, byte for byte
 
 
-def test_unknown_schema_versions_are_refused():
-    log = bytearray(_empty_log())
-    root = draw._root(bytes(log))
-    at = root._at(1)
-    assert at is not None
-    log[at] = 99
-    with pytest.raises(draw.DrawError, match="schema version 99"):
-        draw.plan("n", bytes(log), 1, [], site=0)
+def test_the_same_marks_are_the_same_ops_in_every_known_schema(monkeypatch):
+    """25-27 only added fields and op types, so only the log's version differs."""
+    monkeypatch.setattr(draw.time, "time", lambda: 1.0)
+    marks = [draw.Rect(0, 0, 5, 5), draw.Line(0, 0, 3, 4), draw.Text(5, 5, "S")]
+    logs = [draw.plan("n", _empty_log(v), 1, marks, site=0).log for v in (24, 27)]
+    differing = [(a, b) for a, b in zip(*logs, strict=True) if a != b]
+    assert differing == [(24, 27)] * 3  # the new root, and the two blocks copied into it
+
+
+def test_drawing_on_a_schema_27_log_keeps_ops_this_package_does_not_know():
+    old = _app_log_27()
+    p = draw.plan("n", old, 1, [draw.Line(0, 0, 3, 4)], site=1)
+    assert p.ids == [(1, 7)] and draw.op_ids(p.log) == {(1, 5), (1, 6), (1, 7)}
+    assert p.log.find(old) > 0
+    [page] = decode_local("n", p.log).pages
+    assert [b.kind for b in page.blocks] == [TEXT_BLOCK] and [s.kind for s in page.shapes] == [LINE]
+    erased = draw.plan_erase("n", p.log, [(1, 5), (1, 7)], site=1)
+    assert draw.schema_version(erased.log) == 27
+    [page] = decode_local("n", erased.log).pages
+    assert page.blocks == [] and page.shapes == []
+
+
+@pytest.mark.parametrize("schema", [0, 9, 20, 25, 26, 28, 99])
+def test_unknown_schema_versions_are_refused(schema):
+    log = _empty_log(schema)
+    with pytest.raises(draw.DrawError, match="can't write"):
+        draw.plan("n", log, 1, [draw.Line(0, 0, 1, 1)], site=0)
+    with pytest.raises(draw.DrawError, match="can't write"):
+        draw.plan_erase("n", log, [(0, 1)], site=0)
+
+
+def test_ops_of_one_schema_are_not_added_to_a_log_of_another():
+    with pytest.raises(draw.DrawError, match="schema 27 ops to a schema 24 log"):
+        draw.append(_empty_log(24), _empty_log(27))
 
 
 @pytest.mark.parametrize(
