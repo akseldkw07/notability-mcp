@@ -203,7 +203,9 @@ def describe(library: dict, note: dict) -> dict[str, Any]:
 
 def rename_event(site: int, timestamp: int, title: str, now_ms: int) -> bytes:
     """An AppendOpsEvent{ops: [Op{SetMetadata{title: SetString{value}}}]} with id (site,
-    timestamp): the op the app writes when a note is renamed."""
+    timestamp): the op the app writes when a note is renamed. The event has no schema version
+    (the web app sends none either) and SetMetadata.title is the same in every one seen (9 to
+    27), so renaming needs no check like draw's."""
     b = flatbuffers.Builder(256)
     text = b.CreateString(title)
     b.StartObject(1)  # SetString
@@ -231,10 +233,11 @@ def rename_event(site: int, timestamp: int, title: str, now_ms: int) -> bytes:
     return bytes(b.Output())
 
 
-def bundle_clock(bundle: bytes) -> tuple[int | None, int]:
-    """(editorSite, newest Lamport timestamp) of a NoteBundle."""
+def bundle_clock(bundle: bytes) -> tuple[int, int]:
+    """(editorSite, newest Lamport timestamp) of a NoteBundle. Site 0 (the device that made the
+    note) is the field's default, so the server leaves it out."""
     root = _Table(bundle, struct.unpack_from("<I", bundle, 0)[0])
-    site = root.scalar(2, "<H", None)
+    site = root.scalar(2, "<H", 0)
     newest = max((oid[1] for oid, _, _ in read_ops(bundle, 6)), default=0)
     return site, newest
 
@@ -456,8 +459,6 @@ def rename(note_id: str, title: str, dry_run: bool = False, token: str | None = 
     if not bundle:
         raise AdminError("The note has no op log on the server yet; open it in the app once.")
     site, newest = bundle_clock(bundle)
-    if site is None:
-        raise AdminError("Notability didn't assign this device an editor site for the note.")
     saved = backup("rename", note, bundle)
     now = int(time.time() * 1000)
     timestamp = max(newest, local_clock(nid)) + 1
